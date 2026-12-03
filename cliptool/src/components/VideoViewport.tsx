@@ -10,6 +10,7 @@ interface VideoViewportProps {
   onTimeUpdate?: (t: number) => void;
   debugInfo?: {
     audioCodec?: string | null;
+    videoCodec?: string | null;
     isLocal?: boolean;
   };
   /** A streamed (DASH) preview failed to start or broke mid-playback. The parent falls
@@ -24,6 +25,10 @@ interface VideoViewportProps {
   onReady?: () => void;
   /** The webview could not play this source (not called for streamed previews). */
   onPlaybackError?: (details: string | null) => void;
+  /** The webview could not decode this source (MEDIA_ERR_DECODE or SRC_NOT_SUPPORTED).
+   *  Return true when the parent retries with another source; the error card then stays
+   *  hidden. */
+  onDecodeFailure?: () => boolean;
 }
 
 /** A DASH manifest from the agent (FR-7) rather than a file the element plays directly. */
@@ -31,7 +36,7 @@ function isDashSource(src: string | null): boolean {
   return !!src && src.includes("/yt-dash.mpd");
 }
 
-export default function VideoViewport({ src, videoKey, currentTime, onTimeUpdate, debugInfo, onStreamError, unavailable, onAspectRatio, onReady, onPlaybackError }: VideoViewportProps) {
+export default function VideoViewport({ src, videoKey, currentTime, onTimeUpdate, debugInfo, onStreamError, unavailable, onAspectRatio, onReady, onPlaybackError, onDecodeFailure }: VideoViewportProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const bindVideoRef = (el: HTMLVideoElement | null) => {
     videoRef.current = el;
@@ -323,7 +328,15 @@ export default function VideoViewport({ src, videoKey, currentTime, onTimeUpdate
           onError={async () => {
             // Shaka reports its own failures; the parent falls back to a download.
             if (isDashSource(src)) return;
+            const code = videoRef.current?.error?.code;
+            if (
+              (code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) &&
+              onDecodeFailure?.()
+            ) {
+              return;
+            }
             const audioCodec = debugInfo?.audioCodec ? String(debugInfo.audioCodec) : null;
+            const videoCodec = debugInfo?.videoCodec ? String(debugInfo.videoCodec) : null;
             const ac = audioCodec ? audioCodec.toLowerCase() : "";
             const isPcm = ac.startsWith("pcm") || ac === "lpcm" || ac === "alac" || ac === "flac";
 
@@ -344,14 +357,18 @@ export default function VideoViewport({ src, videoKey, currentTime, onTimeUpdate
 
             const base =
               "Preview failed to load in the app.\n\n" +
+              (videoCodec ? `Detected video codec: ${videoCodec}\n` : "") +
               (audioCodec ? `Detected audio codec: ${audioCodec}\n` : "") +
               (isPcm
                 ? "This file uses lossless/PCM audio (Linear PCM, ALAC, or FLAC), which is not supported for in-app preview. The app will re-encode it for preview automatically — if you see this error, the re-encode may have failed.\n"
+                : "") +
+              (src?.includes("reencode=1")
+                ? "The app already re-encoded the video for preview, and that copy failed too.\n"
                 : "");
 
             const tail =
               (extra ? `\nDetails: ${extra}\n` : "") +
-              "\nWorkaround: export/cl ip from this local file (exports still work), or re-mux/re-encode the file to H.264 + AAC (MP4) for preview.";
+              "\nWorkaround: export/clip from this local file (exports still work), or re-mux/re-encode the file to H.264 + AAC (MP4) for preview.";
 
             setPreviewError(base + tail);
           }}

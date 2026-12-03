@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::hash::{Hash, Hasher};
 use std::collections::hash_map::DefaultHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use hyper::{Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::{Method, Request};
@@ -170,6 +171,14 @@ fn video_codec_is_playable(file_path: &Path) -> bool {
     }
 }
 
+/// True when the query string carries `name=1`.
+fn query_flag(query: &str, name: &str) -> bool {
+    query.split('&').any(|part| {
+        let mut it = part.splitn(2, '=');
+        it.next() == Some(name) && it.next() == Some("1")
+    })
+}
+
 /// Compute a stable cache key for `file_path` based on path + size + mtime.
 fn file_cache_key(file_path: &Path) -> u64 {
     let meta = std::fs::metadata(file_path).ok();
@@ -236,10 +245,33 @@ fn copy_video_args(file_path: &Path) -> Vec<String> {
     a
 }
 
-fn head_proxy_path(file_path: &Path) -> PathBuf {
+/// Suffix that keeps a forced re-encode apart from a copy of the same file. Without it a
+/// copied proxy (H.264 video, fixed audio) would be served again for a file whose H.264
+/// the webview cannot decode, which is the reason the re-encode was asked for.
+fn proxy_variant(reencode: bool) -> &'static str {
+    if reencode { "_re" } else { "" }
+}
+
+/// Whether a proxy of this file copies the video. `reencode` is the frontend's fallback
+/// for H.264 the webview refuses: an Instant Replay recording that starts mid-GOP, with
+/// missing references and frame_num gaps. ffmpeg conceals those errors and writes a clean
+/// stream; WebView2 fails on them (MEDIA_ERR_DECODE), and a copy would keep them.
+fn proxy_copies_video(file_path: &Path, reencode: bool) -> bool {
+    !reencode && source_video_is_playable(file_path)
+}
+
+fn head_proxy_path(file_path: &Path, reencode: bool) -> PathBuf {
     let key = file_cache_key(file_path);
     let cache_dir = std::env::temp_dir().join("clipagent_preview_cache");
-    cache_dir.join(format!("local_preview_head_{key:x}.mp4"))
+    cache_dir.join(format!("local_preview_head_{key:x}{}.mp4", proxy_variant(reencode)))
+}
+
+/// A scratch name no other ffmpeg uses, so two builds of the same proxy can never write
+/// into one file. Whichever finishes renames its complete copy into place.
+fn unique_partial_path(out_path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    out_path.with_extension(format!("{}-{n}.partial.mp4", std::process::id()))
 }
 
 /// Build (or wait for) the head proxy: the first `HEAD_PROXY_SECONDS` of the source with
@@ -254,8 +286,8 @@ fn head_proxy_path(file_path: &Path) -> PathBuf {
 ///    happened to retry. That was the reported "seeking takes 30 seconds".
 ///  * **Read the entire source.** Remuxing 2.6 GB just to fix the audio track costs
 ///    seconds of pure I/O before the first frame, and the full proxy re-reads it anyway.
-fn ensure_head_proxy(file_path: &Path) -> Option<PathBuf> {
-    let out_path = head_proxy_path(file_path);
+fn ensure_head_proxy(file_path: &Path, reencode: bool) -> Option<PathBuf> {
+    let out_path = head_proxy_path(file_path, reencode);
     let lock = out_path.with_extension("lock");
     if let Some(dir) = out_path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -266,22 +298,26 @@ fn ensure_head_proxy(file_path: &Path) -> Option<PathBuf> {
     if lock_is_active(&lock) {
         for _ in 0..600 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if !lock.is_file() {
+            if !lock.is_file() || out_path.is_file() {
                 break;
             }
         }
     }
-    if out_path.is_file() && !lock.is_file() {
+    // The cache path only ever appears through the rename below, so when it exists it is
+    // complete, whatever the lock says.
+    if out_path.is_file() {
         return Some(out_path);
     }
 
+    // Still no file after a minute: the other build is slow or its lock was left by a
+    // crash. Build our own, but into a scratch name of our own, so the two ffmpegs never
+    // write the same file; the rename is atomic and the cache path only ever exists as a
+    // complete, playable file.
     let _ = std::fs::write(&lock, b"");
-    // Write to a scratch name and rename on success: a rename is atomic, so the cache
-    // path only ever exists as a complete, playable file.
-    let tmp_path = out_path.with_extension("partial.mp4");
+    let tmp_path = unique_partial_path(&out_path);
     let in_str = file_path.to_string_lossy().to_string();
     let tmp_str = tmp_path.to_string_lossy().to_string();
-    let copy_video = source_video_is_playable(file_path);
+    let copy_video = proxy_copies_video(file_path, reencode);
     let secs = head_proxy_seconds(copy_video).to_string();
 
     let mut args: Vec<String> = vec![
@@ -326,19 +362,20 @@ fn ensure_head_proxy(file_path: &Path) -> Option<PathBuf> {
 
     if ok && tmp_path.is_file() {
         let _ = std::fs::rename(&tmp_path, &out_path);
-    } else {
-        let _ = std::fs::remove_file(&tmp_path);
     }
+    // A rename that lost to the other build (Windows refuses to replace a file that is
+    // being served) leaves our copy behind; theirs is already in place.
+    let _ = std::fs::remove_file(&tmp_path);
     let _ = std::fs::remove_file(&lock);
 
     if out_path.is_file() { Some(out_path) } else { None }
 }
 
 /// Path for the smooth HQ proxy (hardware-accelerated 720p H.264 re-encode).
-fn hq_proxy_path(file_path: &Path) -> PathBuf {
+fn hq_proxy_path(file_path: &Path, reencode: bool) -> PathBuf {
     let key = file_cache_key(file_path);
     let cache_dir = std::env::temp_dir().join("clipagent_preview_cache");
-    cache_dir.join(format!("local_preview_hq_{key:x}.mp4"))
+    cache_dir.join(format!("local_preview_hq_{key:x}{}.mp4", proxy_variant(reencode)))
 }
 
 /// Sentinel written while the HQ encode is in-flight so a second request doesn't
@@ -373,8 +410,8 @@ fn lock_is_active(lock: &Path) -> bool {
 /// Kick off a background thread that re-encodes `file_path` to a smooth 720p H.264
 /// proxy. Returns immediately; the caller polls `/local-proxy-status` for readiness.
 /// The proxy is cached keyed on file identity so it is only generated once.
-fn start_hq_proxy_bg(file_path: &Path) {
-    let hq = hq_proxy_path(file_path);
+fn start_hq_proxy_bg(file_path: &Path, reencode: bool) {
+    let hq = hq_proxy_path(file_path, reencode);
     // Already done or already in progress — no-op.
     if hq.is_file() { return; }
     let lock = hq_proxy_lock_path(&hq);
@@ -393,7 +430,7 @@ fn start_hq_proxy_bg(file_path: &Path) {
     let lock_str = lock.to_string_lossy().into_owned();
     let ffmpeg = ffmpeg_path();
 
-    let copy_video = source_video_is_playable(file_path);
+    let copy_video = proxy_copies_video(file_path, reencode);
     let audio_map = crate::commands::media::preferred_audio_map(file_path);
     let copy_args = copy_video_args(file_path);
 
@@ -585,12 +622,14 @@ fn start_yt_hq_bg(url: &str, max_h: u32) {
 
 /// Resolve which file `/local-preview` should actually stream: the whole-file proxy when
 /// it exists, otherwise a freshly built head. Blocking — call it from spawn_blocking.
-fn resolve_local_preview_path(decoded: &str, force_pcm_fix: bool) -> Result<PathBuf, String> {
+fn resolve_local_preview_path(decoded: &str, force_pcm_fix: bool, reencode: bool) -> Result<PathBuf, String> {
     let mut resolved_path = PathBuf::from(decoded);
-    if force_pcm_fix {
+    if force_pcm_fix || reencode {
         let p = Path::new(decoded);
-        if p.is_file() && needs_pcm_preview_fix(p) {
-            let hq = hq_proxy_path(p);
+        // A forced re-encode always needs the proxy: the source plays as far as the probe
+        // can tell, and still fails in the webview.
+        if p.is_file() && (reencode || needs_pcm_preview_fix(p)) {
+            let hq = hq_proxy_path(p, reencode);
             // The lock has to be checked first, exactly as /local-proxy-status does. While
             // ffmpeg is writing, the output already exists and is enormous — a 2.6 GB
             // source is hundreds of megabytes in within seconds — but has no moov atom
@@ -610,10 +649,10 @@ fn resolve_local_preview_path(decoded: &str, force_pcm_fix: bool) -> Result<Path
                 // The timeline still spans the whole source — its duration comes from
                 // ffprobe on the original, not from this file — so scrubbing past the
                 // head just waits for the full proxy to land.
-                match ensure_head_proxy(p) {
+                match ensure_head_proxy(p, reencode) {
                     Some(head) => {
                         resolved_path = head;
-                        start_hq_proxy_bg(p);
+                        start_hq_proxy_bg(p, reencode);
                     }
                     None => {
                         return Err("pcm_fix_failed: ffmpeg could not build a preview-safe copy of this file. This usually means the container/streams are unusual or the file is partially corrupted.".to_string());
@@ -1012,21 +1051,15 @@ pub async fn handle_http(
             Ok(u) => u.into_owned(),
             Err(_) => return Ok(text_response(400, "bad_path_encoding")),
         };
-        let mut force_pcm_fix = false;
-        for part in query.split('&') {
-            let mut it = part.splitn(2, '=');
-            if it.next() == Some("pcm_fix") && it.next() == Some("1") {
-                force_pcm_fix = true;
-                break;
-            }
-        }
+        let force_pcm_fix = query_flag(query, "pcm_fix");
+        let reencode = query_flag(query, "reencode");
 
         // ffprobe and ffmpeg below block for seconds. The video element opens several
         // range requests at once, so doing this inline would tie up one tokio worker per
         // request and stall every other endpoint until they finished.
         let decoded_for_fix = decoded.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            resolve_local_preview_path(&decoded_for_fix, force_pcm_fix)
+            resolve_local_preview_path(&decoded_for_fix, force_pcm_fix, reencode)
         })
         .await
         .unwrap_or_else(|_| Err("preview_resolution_panicked".to_string()));
@@ -1303,7 +1336,7 @@ pub async fn handle_http(
             Err(_) => return Ok(text_response(400, "bad_path_encoding")),
         };
         let orig = Path::new(&decoded);
-        let hq = hq_proxy_path(orig);
+        let hq = hq_proxy_path(orig, query_flag(query, "reencode"));
         let lock = hq_proxy_lock_path(&hq);
 
         // Check lock FIRST: while FFmpeg is writing, the output file may already exist
@@ -1812,5 +1845,127 @@ mod tests {
         }
         assert!(resolves_to_blocked_ip("http://localtest.me/x").await);
         assert!(!resolves_to_blocked_ip("https://www.youtube.com/").await);
+    }
+
+    #[test]
+    fn copied_and_reencoded_proxies_never_share_a_file() {
+        let src = Path::new("/nonexistent/Replay DVR.mp4");
+        assert_ne!(head_proxy_path(src, false), head_proxy_path(src, true));
+        assert_ne!(hq_proxy_path(src, false), hq_proxy_path(src, true));
+        let out = head_proxy_path(src, true);
+        assert_ne!(unique_partial_path(&out), unique_partial_path(&out));
+
+        assert!(query_flag("path=a%20b&pcm_fix=1&reencode=1", "reencode"));
+        assert!(query_flag("path=a%20b&pcm_fix=1&reencode=1", "pcm_fix"));
+        assert!(!query_flag("path=a%20b&pcm_fix=1", "reencode"));
+        assert!(!query_flag("path=reencode=1", "reencode"));
+    }
+
+    /// (first video packet is a keyframe, decoded frames, video packets)
+    fn probe_video(path: &Path) -> (bool, u64, u64) {
+        let first = crate::proc::command(ffprobe_path())
+            .args(["-v", "error", "-select_streams", "v:0", "-show_packets",
+                   "-read_intervals", "%+#1", "-show_entries", "packet=flags", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let counts = crate::proc::command(ffprobe_path())
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-count_packets",
+                   "-show_entries", "stream=nb_read_frames,nb_read_packets", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let counts = String::from_utf8_lossy(&counts.stdout);
+        let n: Vec<u64> = counts.trim().split(',').map(|s| s.parse().unwrap_or(0)).collect();
+        (String::from_utf8_lossy(&first.stdout).trim().starts_with('K'), n[0], n[1])
+    }
+
+    /// An Instant Replay recording starts mid-GOP: its first pictures reference frames the
+    /// buffer already dropped. WebView2 fails on it while ffmpeg conceals the damage, so the
+    /// forced re-encode must hand the webview a stream that starts on a keyframe and
+    /// decodes every frame.
+    #[test]
+    fn reencoded_proxy_repairs_a_recording_that_starts_mid_gop() {
+        if !ffmpeg_path().is_file() || !ffprobe_path().is_file() {
+            eprintln!("skipped: no bundled ffmpeg/ffprobe");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("klipprr_midgop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("full.h264");
+        let ok = crate::proc::command(ffmpeg_path())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
+                   "-t", "4", "-c:v", "libx264", "-g", "60", "-bf", "0", "-pix_fmt", "yuv420p",
+                   "-f", "h264"])
+            .arg(&raw)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("skipped: this ffmpeg has no libx264");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // Drop the first IDR picture, keeping SPS/PPS, so the stream opens on P-frames.
+        let data = std::fs::read(&raw).unwrap();
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 3 <= data.len() {
+            if data[i..i + 3] == [0, 0, 1] {
+                starts.push(i + 3);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let mut broken = Vec::new();
+        let mut seen_p = false;
+        for (k, &s) in starts.iter().enumerate() {
+            let mut e = starts.get(k + 1).map(|n| n - 3).unwrap_or(data.len());
+            while e > s && starts.get(k + 1).is_some() && data[e - 1] == 0 {
+                e -= 1;
+            }
+            let nal_type = data[s] & 0x1f;
+            if nal_type == 1 {
+                seen_p = true;
+            }
+            if nal_type == 5 && !seen_p {
+                continue;
+            }
+            broken.extend_from_slice(&[0, 0, 0, 1]);
+            broken.extend_from_slice(&data[s..e]);
+        }
+        let broken_raw = dir.join("broken.h264");
+        std::fs::write(&broken_raw, &broken).unwrap();
+
+        let src = dir.join("Replay DVR.mp4");
+        let ok = crate::proc::command(ffmpeg_path())
+            .args(["-v", "error", "-y", "-fflags", "+genpts", "-r", "30", "-i"])
+            .arg(&broken_raw)
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "3.9",
+                   "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-copyinkf", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "could not build the mid-GOP source");
+        let (key, frames, packets) = probe_video(&src);
+        assert!(!key && frames < packets, "source should start mid-GOP: {key} {frames}/{packets}");
+
+        let fixed = ensure_head_proxy(&src, true).expect("re-encoded proxy");
+        assert!(fixed.to_string_lossy().contains("_re."));
+        let (key, frames, packets) = probe_video(&fixed);
+        assert!(key && frames == packets && frames > 0, "re-encode should be clean: {key} {frames}/{packets}");
+        // Re-encoded, not copied: the proxy encoder scales to 720 lines, the source has 240.
+        let h = crate::proc::command(ffprobe_path())
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0"])
+            .arg(&fixed)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&h.stdout).trim(), "720");
+
+        let _ = std::fs::remove_file(&fixed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
