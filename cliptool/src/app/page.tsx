@@ -936,8 +936,9 @@ async function refreshUsage() {
           title,
           duration: Number(duration) || 0,
           preview: { url: previewUrlForVideo },
-          // Non-standard field; used only for in-app diagnostics when local preview fails.
+          // Non-standard fields; used only for in-app diagnostics when local preview fails.
           audio_codec: audioCodec,
+          video_codec: videoCodec,
           capabilities: { fast_max_height: 1080, true_max_height: 1080, true_max_requires_reencode: false },
         },
       };
@@ -1107,6 +1108,8 @@ async function refreshUsage() {
     if (!localFilePath || !isTauri) return;
     // Only poll when a pcm_fix was applied (URL carries pcm_fix=1 param)
     if (!videoData?.previewUrl?.includes("pcm_fix=1")) return;
+    // A forced re-encode builds its own proxy, kept apart from the copied one.
+    const reencode = videoData.previewUrl.includes("reencode=1") ? "&reencode=1" : "";
 
     let active = true;
     let intervalId: number | null = null;
@@ -1115,7 +1118,7 @@ async function refreshUsage() {
       if (!active) return;
       try {
         const res = await fetch(
-          `${CLIPAGENT_HTTP}/local-proxy-status?path=${encodeURIComponent(localFilePath)}`
+          `${CLIPAGENT_HTTP}/local-proxy-status?path=${encodeURIComponent(localFilePath)}${reencode}`
         );
         const data = (await res.json()) as { status: string; path?: string };
         if (!active) return;
@@ -1138,7 +1141,7 @@ async function refreshUsage() {
       if (intervalId !== null) clearInterval(intervalId);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localFilePath, videoData?.id]);
+  }, [localFilePath, videoData?.id, videoData?.previewUrl]);
 
   // Advance load progress while loading: fast start, exponential deceleration toward 90%.
   useEffect(() => {
@@ -2206,8 +2209,32 @@ useEffect(() => {
                     ...loadContext(),
                     reason: "playback_error",
                     audio_codec: (videoData?.raw as { audio_codec?: string } | undefined)?.audio_codec ?? null,
+                    video_codec: (videoData?.raw as { video_codec?: string } | undefined)?.video_codec ?? null,
                     details: details ? scrubText(details) : null,
                   });
+                }}
+                onDecodeFailure={() => {
+                  // H.264 the webview refuses but ffmpeg plays: an NVIDIA Instant Replay
+                  // recording starts mid-GOP, and WebView2 fails on the missing references
+                  // (exports work, ffmpeg conceals them). Retry once through the agent with
+                  // the video re-encoded; only a failure of that shows the error card.
+                  const url = videoData?.previewUrl;
+                  if (!localFilePath || !url?.includes("/local-preview") || url.includes("reencode=1")) return false;
+                  trackEvent("preview_failed", {
+                    ...loadContext(),
+                    reason: "local_decode_retry_reencode",
+                    audio_codec: (videoData?.raw as { audio_codec?: string } | undefined)?.audio_codec ?? null,
+                    video_codec: (videoData?.raw as { video_codec?: string } | undefined)?.video_codec ?? null,
+                  });
+                  setVideoData((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          previewUrl: `${CLIPAGENT_HTTP}/local-preview?path=${encodeURIComponent(localFilePath)}&pcm_fix=1&reencode=1`,
+                        }
+                      : prev
+                  );
+                  return true;
                 }}
                 onStreamError={(reason) => {
                   console.warn("[stream preview] falling back to download:", reason);
@@ -2217,6 +2244,7 @@ useEffect(() => {
                 debugInfo={{
                   isLocal: Boolean(localFilePath),
                   audioCodec: (videoData as any)?.raw?.audio_codec ?? null,
+                  videoCodec: videoData.raw?.video_codec ?? null,
                 }}
                 onTimeUpdate={(t) => {
                   if (Date.now() - programmaticSeekAtRef.current < 250) return;

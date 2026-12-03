@@ -127,6 +127,8 @@ export interface ResolveResponse {
   best?: { url: string };
   /** Local-only diagnostic: detected audio codec from ffprobe (e.g. pcm_s16le, lpcm). */
   audio_codec?: string | null;
+  /** Local-only diagnostic: detected video codec from ffprobe (e.g. h264, hevc). */
+  video_codec?: string | null;
   capabilities?: {
     fast_max_height: number;
     true_max_height: number;
