@@ -188,7 +188,7 @@ fn main() {
 
             // Register clipagent:// with the OS (required for browser "Open Klipprr"; WiX/NSIS use
             // plugins.deep-link.desktop.schemes). register_all points the scheme at this executable,
-            // which also makes deep links work in `tauri dev` without an MSI install.
+            // which also makes deep links work in `tauri dev` without an installed build.
             //
             // macOS: do not call register_all here — Tauri documents it for Windows/Linux only.
             // The .app bundle registers the scheme via Info.plist (bundle.macOS.infoPlist); the

@@ -13,7 +13,7 @@
    → .github/workflows/release.yml
        job "preflight"        (macos-latest)  the same Release check, run again
        job "release"          (macos-latest)  → .app + .dmg + .app.tar.gz + .sig
-       job "release-windows"  (windows-latest, continue-on-error) → .msi
+       job "release-windows"  (windows-latest, continue-on-error) → Klipprr_<ver>_x64-setup.exe + .sig
 ```
 
 The version must be bumped **by hand in two places** before tagging:
@@ -139,6 +139,15 @@ installs can never auto-update again — they must be manually re-downloaded. Sa
 ## Windows
 
 Unsigned. `continue-on-error: true`, so a Windows failure does not fail the release.
+
+The installer is Tauri's NSIS bundle (`--bundles nsis`, `Klipprr_<ver>_x64-setup.exe`) with
+`bundle.windows.nsis.installMode = "currentUser"`: it installs per user into
+`%LOCALAPPDATA%\Klipprr`, needs no admin prompt, and puts the shortcut on the user's own
+Desktop and Start menu (the finish page's "Create desktop shortcut" box is ticked by default;
+passive and silent installs always create it; updates keep the existing one). Up to 0.1.46
+Windows shipped an all-users MSI. The updater entry `windows-x86_64` in `latest.json` points at
+the `-setup.exe` and its `.sig`. There is no migration from the MSI: uninstall an MSI install by
+hand, then run the `-setup.exe`.
 ffmpeg and yt-dlp are pinned by hash in `tools.lock`, like macOS: ffmpeg is BtbN's GPL
 build mirrored unchanged as a pre-release of this repo (`FFMPEG_WINDOWS_BUILD`), fetched by
 `scripts/fetch-ffmpeg.sh windows`. The Windows build cannot be compiled on a Mac (a C

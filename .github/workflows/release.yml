@@ -24,7 +24,7 @@
 #   RELEASES_PUBLIC_REPO_TOKEN - Secret: PAT with repo scope, to create releases in that public repo
 # See doc/WINDOWS_RELEASE_PLAN.md for Windows (unsigned build; signing is optional).
 #
-# Windows job runs after the Mac job and adds a .msi to the same release. To re-run only
+# Windows job runs after the Mac job and adds the per-user NSIS installer (*-setup.exe) to the same release. To re-run only
 # the Windows build (e.g. after a fix) without burning macOS minutes: Actions → Release
 # → Run workflow → set "Only run Windows build..." to true and version (e.g. 0.1.12).
 #
@@ -243,7 +243,8 @@ jobs:
           echo "✅ Vercel Blob URL: $BLOB_URL"
           echo "   Set NEXT_PUBLIC_MAC_DOWNLOAD_URL=$BLOB_URL in Vercel (only needed on first run)"
 
-  # Windows build (unsigned). Runs after Mac job; uploads .msi to same release.
+  # Windows build (unsigned). Runs after Mac job; uploads the NSIS *-setup.exe to same release.
+  # Per-user install (bundle.windows.nsis.installMode = currentUser): no admin prompt.
   # continue-on-error: true so a Windows failure does not mark the workflow failed (Mac release is already done).
   release-windows:
     # !cancelled() rather than success(): this job only needs the macOS job to be *finished*,
@@ -294,7 +295,7 @@ jobs:
         shell: bash
         run: ./scripts/fetch-yt-dlp.sh windows
 
-      - name: Tauri build (Windows MSI)
+      - name: Tauri build (Windows NSIS, per user)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -305,7 +306,7 @@ jobs:
           KLIPPRR_LICENSE_ED25519_PUB_B64: ${{ secrets.KLIPPRR_LICENSE_ED25519_PUB_B64 }}
         run: |
           cd clipagent/src-tauri
-          cargo tauri build --bundles msi
+          cargo tauri build --bundles nsis
 
       # Normally the macOS job has already created this release. When that job failed, it
       # has not — so create it rather than failing with "release not found".
@@ -325,8 +326,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $msi = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($msi) { gh release upload $tag $msi.FullName --clobber; echo "Uploaded $($msi.Name)" } else { echo "No .msi found"; exit 1 }
+          $exe = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($exe) { gh release upload $tag $exe.FullName --clobber; echo "Uploaded $($exe.Name)" } else { echo "No NSIS -setup.exe found"; exit 1 }
 
       - name: Mirror Windows asset to public repo
         if: vars.RELEASES_PUBLIC_REPO != ''
@@ -335,13 +336,13 @@ jobs:
           PUBLIC_REPO: ${{ vars.RELEASES_PUBLIC_REPO }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $msi = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($msi) {
-            gh release upload $tag $msi.FullName --repo $env:PUBLIC_REPO --clobber
-            echo "Mirrored $($msi.Name) to $env:PUBLIC_REPO"
+          $exe = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($exe) {
+            gh release upload $tag $exe.FullName --repo $env:PUBLIC_REPO --clobber
+            echo "Mirrored $($exe.Name) to $env:PUBLIC_REPO"
           }
 
-      # Auto-update on Windows: upload the updater signature Tauri wrote next to the .msi and
+      # Auto-update on Windows: upload the updater signature Tauri wrote next to the -setup.exe and
       # add a "windows-x86_64" entry to the latest.json the macOS job published. Without
       # both, a Windows install never finds an update (true up to 0.1.43).
       - name: Add Windows to the auto-updater (latest.json)
@@ -352,15 +353,15 @@ jobs:
           PUBLIC_REPO: ${{ vars.RELEASES_PUBLIC_REPO }}
           TAG: ${{ github.ref_name }}
         run: |
-          MSI=$(ls clipagent/src-tauri/target/release/bundle/msi/*.msi | head -1)
-          SIG="$MSI.sig"
-          [ -f "$SIG" ] || { echo "No updater signature next to $MSI"; exit 1; }
+          EXE=$(ls clipagent/src-tauri/target/release/bundle/nsis/*-setup.exe | head -1)
+          SIG="$EXE.sig"
+          [ -f "$SIG" ] || { echo "No updater signature next to $EXE"; exit 1; }
           gh release upload "$TAG" --repo "$PUBLIC_REPO" "$SIG" --clobber
           mkdir -p manifest
           gh release download "$TAG" --repo "$PUBLIC_REPO" --pattern latest.json --dir manifest --clobber || true
-          python - "$TAG" "$PUBLIC_REPO" "$MSI" "$SIG" <<'PY'
+          python - "$TAG" "$PUBLIC_REPO" "$EXE" "$SIG" <<'PY'
           import json, os, sys, urllib.parse, datetime
-          tag, repo, msi, sig = sys.argv[1:]
+          tag, repo, installer, sig = sys.argv[1:]
           version = tag.lstrip("v")
           path = "manifest/latest.json"
           if os.path.exists(path):
@@ -371,7 +372,7 @@ jobs:
                    "pub_date": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "platforms": {}}
           m.setdefault("platforms", {})["windows-x86_64"] = {
               "signature": open(sig).read().strip(),
-              "url": "https://github.com/%s/releases/download/%s/%s" % (repo, tag, urllib.parse.quote(os.path.basename(msi))),
+              "url": "https://github.com/%s/releases/download/%s/%s" % (repo, tag, urllib.parse.quote(os.path.basename(installer))),
           }
           json.dump(m, open("latest.json", "w"))
           print("latest.json platforms:", ", ".join(sorted(m["platforms"])))
@@ -379,7 +380,7 @@ jobs:
           gh release upload "$TAG" --repo "$PUBLIC_REPO" latest.json --clobber
 
   # Same as release-windows but no Mac job: for re-running only Windows and attaching to existing release.
-  # Builds from default branch (main) so fixes are included; uploads MSI to existing release for the given version.
+  # Builds from default branch (main) so fixes are included; uploads the NSIS installer to existing release for the given version.
   release-windows-only:
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.windows_only == 'true'
     permissions:
@@ -422,7 +423,7 @@ jobs:
         shell: bash
         run: ./scripts/fetch-yt-dlp.sh windows
 
-      - name: Tauri build (Windows MSI)
+      - name: Tauri build (Windows NSIS, per user)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -432,15 +433,15 @@ jobs:
           NEXT_PUBLIC_POSTHOG_HOST: ${{ vars.NEXT_PUBLIC_POSTHOG_HOST }}
         run: |
           cd clipagent/src-tauri
-          cargo tauri build --bundles msi
+          cargo tauri build --bundles nsis
 
       - name: Upload Windows asset to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "v${{ github.event.inputs.version }}"
-          $msi = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($msi) { gh release upload $tag $msi.FullName --clobber; echo "Uploaded $($msi.Name)" } else { echo "No .msi found"; exit 1 }
+          $exe = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($exe) { gh release upload $tag $exe.FullName --clobber; echo "Uploaded $($exe.Name)" } else { echo "No NSIS -setup.exe found"; exit 1 }
 
       - name: Mirror Windows asset to public repo
         if: vars.RELEASES_PUBLIC_REPO != ''
@@ -449,13 +450,13 @@ jobs:
           PUBLIC_REPO: ${{ vars.RELEASES_PUBLIC_REPO }}
         run: |
           $tag = "v${{ github.event.inputs.version }}"
-          $msi = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($msi) {
-            gh release upload $tag $msi.FullName --repo $env:PUBLIC_REPO --clobber
-            echo "Mirrored $($msi.Name) to $env:PUBLIC_REPO"
+          $exe = Get-ChildItem -Path "clipagent\src-tauri\target\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($exe) {
+            gh release upload $tag $exe.FullName --repo $env:PUBLIC_REPO --clobber
+            echo "Mirrored $($exe.Name) to $env:PUBLIC_REPO"
           }
 
-      # Auto-update on Windows: upload the updater signature Tauri wrote next to the .msi and
+      # Auto-update on Windows: upload the updater signature Tauri wrote next to the -setup.exe and
       # add a "windows-x86_64" entry to the latest.json the macOS job published. Without
       # both, a Windows install never finds an update (true up to 0.1.43).
       - name: Add Windows to the auto-updater (latest.json)
@@ -466,15 +467,15 @@ jobs:
           PUBLIC_REPO: ${{ vars.RELEASES_PUBLIC_REPO }}
           TAG: v${{ github.event.inputs.version }}
         run: |
-          MSI=$(ls clipagent/src-tauri/target/release/bundle/msi/*.msi | head -1)
-          SIG="$MSI.sig"
-          [ -f "$SIG" ] || { echo "No updater signature next to $MSI"; exit 1; }
+          EXE=$(ls clipagent/src-tauri/target/release/bundle/nsis/*-setup.exe | head -1)
+          SIG="$EXE.sig"
+          [ -f "$SIG" ] || { echo "No updater signature next to $EXE"; exit 1; }
           gh release upload "$TAG" --repo "$PUBLIC_REPO" "$SIG" --clobber
           mkdir -p manifest
           gh release download "$TAG" --repo "$PUBLIC_REPO" --pattern latest.json --dir manifest --clobber || true
-          python - "$TAG" "$PUBLIC_REPO" "$MSI" "$SIG" <<'PY'
+          python - "$TAG" "$PUBLIC_REPO" "$EXE" "$SIG" <<'PY'
           import json, os, sys, urllib.parse, datetime
-          tag, repo, msi, sig = sys.argv[1:]
+          tag, repo, installer, sig = sys.argv[1:]
           version = tag.lstrip("v")
           path = "manifest/latest.json"
           if os.path.exists(path):
@@ -485,7 +486,7 @@ jobs:
                    "pub_date": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "platforms": {}}
           m.setdefault("platforms", {})["windows-x86_64"] = {
               "signature": open(sig).read().strip(),
-              "url": "https://github.com/%s/releases/download/%s/%s" % (repo, tag, urllib.parse.quote(os.path.basename(msi))),
+              "url": "https://github.com/%s/releases/download/%s/%s" % (repo, tag, urllib.parse.quote(os.path.basename(installer))),
           }
           json.dump(m, open("latest.json", "w"))
           print("latest.json platforms:", ", ".join(sorted(m["platforms"])))
